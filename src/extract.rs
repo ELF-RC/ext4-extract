@@ -878,25 +878,39 @@ impl StreamWriter {
     }
 
     /// Append one contribution of file data (may contain zero runs).
-    fn write_contrib(&mut self, mut data: &[u8]) {
+    fn write_contrib(&mut self, data: &[u8]) {
         let base = self.stream_pos;
         if self.opts.sparse {
+            // scan for long zero runs and turn them into holes
             let mut i = 0usize;
             while i < data.len() {
                 let z = zero_run(&data[i..]);
                 if z >= SPARSE_MIN {
-                    i += z;
+                    i += z; // hole: nothing to write
                     continue;
                 }
-                let j = (i + z).min(data.len());
-                let _ = write_all_at(&self.file, &data[i..j], base + i as u64);
-                i = j;
+                // write the run of data up to the next long zero run
+                let seg_start = i;
+                i += z;
+                loop {
+                    while i < data.len() && data[i] != 0 {
+                        i += 1;
+                    }
+                    if i >= data.len() {
+                        break;
+                    }
+                    let z2 = zero_run(&data[i..]);
+                    if z2 >= SPARSE_MIN {
+                        break;
+                    }
+                    i += z2;
+                }
+                let _ = write_all_at(&self.file, &data[seg_start..i], base + seg_start as u64);
             }
         } else {
             let _ = write_all_at(&self.file, data, base);
         }
         self.stream_pos += data.len() as u64;
-        let _ = &mut data;
     }
 
     /// Append a zero region (hole in the source file / uninitialized extent).
