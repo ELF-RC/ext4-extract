@@ -1,0 +1,4 @@
+/target
+__pycache__/
+*.pyc
+/ext4-extract-x86_64-linux

@@ -1,0 +1,20 @@
+[package]
+name = "ext4-extract-rs"
+version = "1.0.0"
+edition = "2021"
+description = "High-performance ext4 image extractor with byte-exact python-ext4 parity"
+license = "MIT"
+
+[[bin]]
+name = "ext4-extract"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
