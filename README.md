@@ -1,0 +1,170 @@
+# ext4-extract-rs
+
+高性能 ext4 镜像分解（提取）器，输出与 [Eeems/python-ext4](https://github.com/Eeems/python-ext4) **逐字节一致**。
+
+用 Rust 编写，为"Android 系统镜像 = 海量小文件 + 若干大文件"这一典型负载做了深度 IO 优化：
+顺序化读取调度、跨文件读合并、大小文件双通道、全并行提取。
+
+```
+用法: ext4-extract [OPTIONS] <IMAGE> <OUTPUT_DIR>
+```
+
+## 特性
+
+1. **逐字节一致**：文件集合（不多不少）与每个文件的内容字节流、符号链接目标，
+   与 python-ext4 提取结果完全一致。python 版的所有解析怪癖均已 1:1 复刻（见下文）。
+2. **高效率**：零拷贝式批量 pread，工作线程数默认等于 CPU 核数，读写两侧并行流水。
+3. **高速度**：小文件按镜像内磁盘偏移排序 + 跨文件读合并（64 KiB 间隙内合并为一次
+   顺序读），大文件按 4 MiB 块流式传输。
+4. **吃满硬件**：每个工作线程独立发起批量 IO，源盘与目标盘可同时打满；
+   读合并窗口把海量随机小读变成顺序大读（HDD 上是数量级的提升，NVMe 上提升队列深度）。
+5. **完整 Unicode 文件名**：文件名按原始字节处理（`OsStr`），中文、emoji、
+   无效 UTF-8 字节序列的文件名都完整保留。
+6. **大文件 + 小文件混合负载**：双通道处理（小文件走合并窗口批量通道，
+   ≥2 MiB 的文件走 4 MiB 流式通道），互不阻塞。
+
+## 与 python-ext4 的逐字节一致语义
+
+以下 python 版行为被刻意完整复刻（`src/ext4.rs` 中均有 `PARITY:` 注释标注）：
+
+| 语义 | 说明 |
+| --- | --- |
+| 目录枚举 | 与 `Directory._opendir` / `opendir` 完全一致的遍历规则 |
+| `rec_len == 0` | 按 8 字节步进跳过（怪癖） |
+| `inode == 0` / `name_len == 0` | 跳过整条 `rec_len` |
+| `rec_len < (8+name_len+3)&~3` | 中止整个目录的解析（与 python `break` 一致） |
+| 文件名截断 | 与 ctypes `c_char * 255` 一致：遇 NUL 截断 |
+| `DIR_CSUM`(0xDE) 尾项 | 跳过；其他非法 file_type 报错（与 python 一致） |
+| 空洞 / 未初始化 extent | 读出全零（`ee_len >= 32768` 为未初始化） |
+| 无 EXTENTS 标志的 inode | 全零（python 版不实现块映射） |
+| extent 重叠 | 以 BFS 顺序中第一个覆盖该块的 extent 为准 |
+| inline data | 从 inode 表 `i_block` 处读取 `i_size` 字节，**不**按 60 字节截断（可越过 inode 边界） |
+| 快符号链接 | `i_blocks_lo == 0` 且非 inline，目标在 `i_block` 中；`i_size > 60` 报错 |
+| 镜像 EOF 截断 | 短读的块不补零，后续字节流前移（`b"".join` 语义） |
+| htree 目录 | 线性扫描（python 的 `opendir` 即如此），根块由 `..` 的大 `rec_len` 自然跳过 |
+| 块大小 / 描述符 | `2^(10+s_log_block_size)`；组数由 inode 数推导（python 的怪癖） |
+| 校验 | 只查魔数（与 python `verify()` 一致），不做 checksum 校验 |
+
+输出树与 python 版一致的构造规则：跳过 `.` / `..`；目录递归；普通文件写内容；
+符号链接按目标字节创建；fifo/设备节点/socket 默认跳过（可用 `--specials mknod` 创建）；
+同名重复条目（损坏镜像）以最后一条为准（等价于 python 的 `open(…, 'wb')` 覆盖语义）。
+
+## 用法
+
+```bash
+ext4-extract system.img out/                  # 基本用法
+ext4-extract --offset 4096 embedded.img out/  # 镜像内嵌于其他文件时指定偏移
+ext4-extract --sparse huge.img out/           # 零区域写为稀疏洞（内容字节一致，省空间/提速）
+ext4-extract -j 16 system.img out/            # 指定线程数
+ext4-extract --preserve system.img out/       # 恢复权限位与时间戳（默认不恢复，与 python 版一致）
+```
+
+选项：
+
+| 选项 | 说明 |
+| --- | --- |
+| `-o, --offset <BYTES>` | 文件系统在镜像中的偏移（支持 `0x` 十六进制） |
+| `-j, --threads <N>` | 工作线程数（默认 = CPU 数 x4，限制在 4..32） |
+| `--sparse` | 零区域写为稀疏洞，而非实写零字节 |
+| `--preserve` | 恢复权限位与时间戳（默认不恢复，与 python 版行为一致且最快） |
+| `--no-mode` / `--no-times` | 单独关闭权限位 / 时间戳恢复（与 `--preserve` 组合使用） |
+| `--specials skip\|mknod` | fifo/字符设备/块设备/socket 的处理方式（默认 skip） |
+| `-q, --quiet` | 只输出错误 |
+
+> 注：文件内容与文件集合在任何选项组合下都与 python 版逐字节一致；
+> `--sparse` 只影响零字节的物理存储形式（读取结果完全相同）。
+
+## 构建
+
+```bash
+cargo build --release
+# 产物: target/release/ext4-extract
+```
+
+静态链接（便于拷贝到其他机器）：
+
+```bash
+rustup target add x86_64-unknown-linux-gnu
+RUSTFLAGS='-C target-feature=+crt-static' cargo build --release
+```
+
+## 验证逐字节一致性
+
+`tools/` 内含完整的差分测试套件：
+
+```bash
+# 1. 生成测试语料（含 htree、块映射、inline data、空洞、非 ASCII 文件名等边界）
+python3 tools/gen_corpus.py /tmp/corpus
+
+# 2. 运行差分测试（python-ext4 提取 vs 本工具提取，逐字节比对）
+PYTHON_EXT4=/path/to/python-ext4 tools/run_parity.sh /tmp/corpus
+```
+
+`tools/py_extract.py` 是基于 python-ext4 的参考提取器（即"python 版"），
+`tools/compare_trees.py` 对两棵输出树做严格逐字节比对（文件集合、内容哈希、
+链接目标、可选的权限/时间戳）。
+
+## 性能设计
+
+```
+                ┌──────────── 顺序 DFS 遍历（建目录/符号链接，收集文件任务）
+                │
+  镜像 (pread) ──┼── 小文件通道: 任务按磁盘偏移排序 → 跨文件读合并窗口 → 批量写
+                │              (64 KiB 间隙合并 / 单窗口 ≤ 4 MiB)
+                └── 大文件通道: 4 MiB 块流式读写，逐段顺序传输
+                          ↓
+                    输出文件系统
+```
+
+- **读合并**：同一批次内磁盘偏移相近的小文件数据合并为一次大读，消除海量随机小读
+- **偏移排序**：所有任务按镜像内物理偏移处理，机械盘顺序化、SSD 局部性最优
+- **双通道**：大文件不阻塞小文件批次，两类负载并行推进
+- **零拷贝**：读窗口直接切片写入输出，无多余缓冲复制
+- **元数据最小化**：权限/时间戳各一次系统调用，可关闭
+
+## 基准测试
+
+### 真实 Android GSI 实测（2026-12-30）
+
+官方 Android 18 GSI（developer.android.com 下载，SHA-256 校验通过），
+与 python-ext4 提取结果**逐字节比对**：
+
+| 镜像 | 大小 | 条目数 | 逐字节一致 | python-ext4 | ext4-extract | 加速比 |
+| --- | ---: | ---: | --- | ---: | ---: | ---: |
+| GSI ARM64 (AOSP 无 GMS) | 2.1 GB | 4549 | ✅ 完全一致 | 8.4–8.8 s | **1.4 s** | **6×** |
+| GSI ARM64+GMS | 4.08 GB | 4326 | ✅ 完全一致 | 34.4–34.6 s | **2.4–2.7 s** | **14×** |
+
+- 文件集合不多不少（普通文件、目录、符号链接数量均相同）
+- 普通文件内容 SHA-256 逐一相同，符号链接目标字节相同
+- GMS 版小文件更多、大文件（APK）更大，差距拉大到 14 倍——镜像越接近
+  "大量小文件 + 若干大文件"的真实 Android 系统镜像，优势越明显
+
+### 提取逻辑对比（合成镜像，热缓存，输出到内存盘）
+
+| 镜像 | 文件数 | 输出大小 | python-ext4 | ext4-extract | 加速比 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Android 风格小镜像 | 613 | 465 MB | 1.70 s | **0.20 s** | **8.5x** |
+| Android 风格中镜像 | 1333 | 572 MB | 1.65 s | **0.24 s** | **7x** |
+
+本工具提取吞吐约 **1.3–2.4 GB/s**。文件越多、镜像越大，差距越大（python 版逐块
+构造 BlockIO 对象的开销随块数线性增长，且其 LRU 缓存仅 32 项，大镜像上反复失效）。
+
+### 线程扩展性（同一中镜像，输出到内存盘）
+
+| 线程数 | 1 | 4 | 16 |
+| --- | ---: | ---: | ---: |
+| 耗时 | 0.48 s | 0.29 s | 0.27 s |
+
+### 本仓库内复现
+
+```bash
+# 生成 Android 风格测试镜像（大量小文件 + 若干大文件 + 空洞/符号链接/硬链接）
+python3 tools/gen_bench.py /tmp/bench.img 6144
+
+# 对比计时（python 版 vs Rust 版）
+tools/bench.sh /tmp/bench.img
+
+# 小规模快速验证（输出放内存盘）
+python3 tools/gen_bench.py /tmp/tiny.img 640
+./target/release/ext4-extract /tmp/tiny.img /dev/shm/out
+```

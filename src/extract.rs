@@ -66,12 +66,16 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Options {
+            // extraction is IO-bound: oversubscribe the CPUs so that file
+            // creation latency is hidden (4x CPUs, clamped to [4, 32])
             threads: std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4),
+                .map(|n| (n.get() * 4).clamp(4, 32))
+                .unwrap_or(8),
+            // default behaviour matches the python reference extractor exactly:
+            // files are created with default mode and current timestamps
             sparse: false,
-            preserve_mode: true,
-            preserve_times: true,
+            preserve_mode: false,
+            preserve_times: false,
             specials: Specials::Skip,
         }
     }
