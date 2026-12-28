@@ -665,7 +665,7 @@ impl Worker {
     /// Read one disk range into `self.scratch` (looping pread, short at EOF).
     fn read_into(&mut self, vol: &Volume, disk_off: u64, len: u64) -> Result<()> {
         self.scratch.clear();
-        let mut at = disk_off;
+        let mut at = vol.offset + disk_off;
         let mut want = len;
         while want > 0 {
             let chunk = want.min(65536) as usize;

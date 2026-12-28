@@ -228,7 +228,7 @@ impl Volume {
         let mut out = Vec::with_capacity(want.min(1 << 17));
         let mut buf = [0u8; 65536];
         let mut remaining = want;
-        let mut at = pos;
+        let mut at = self.offset + pos;
         while remaining > 0 {
             let chunk = remaining.min(buf.len());
             let n = self.file.read_at(&mut buf[..chunk], at)?;
