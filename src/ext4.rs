@@ -197,7 +197,7 @@ impl Volume {
             read_exact_at(&file, offset + off, &mut desc[..60])
                 .map_err(|_| Error::Short(format!("BlockDescriptor {index}")))?;
             let lo = u32le(&desc, 8) as u64;
-            let hi = if is64 { u32le(&desc, 24) as u64 } else { 0 };
+            let hi = if is64 { u32le(&desc, 40) as u64 } else { 0 };
             gdt.push(GroupDesc {
                 bg_inode_table: hi << 32 | lo,
             });
