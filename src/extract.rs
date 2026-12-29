@@ -952,7 +952,14 @@ impl Worker {
             sinks.push(JobSink::File(StreamWriter::create(job, &self.opts)?));
         }
         let lens = self.assemble_batch(vol, batch, &mut sinks)?;
-        drop(sinks);
+        // finish every file sink: applies --sparse set_len, permission bits
+        // and timestamps (dropping the writer without finish() would skip all
+        // of that - sparse output would be truncated)
+        for sink in sinks {
+            if let JobSink::File(mut w) = sink {
+                w.finish()?;
+            }
+        }
         for len in lens {
             bytes.fetch_add(len, Ordering::SeqCst);
         }
