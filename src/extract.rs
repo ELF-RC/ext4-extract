@@ -3,8 +3,9 @@
 //! Pipeline:
 //!   1. sequential DFS walk in exactly the reference library's enumeration
 //!      order (creates directories and symlinks, collects regular-file jobs)
-//!   2. regular files are read with coalesced, disk-offset-ordered windows and
-//!      written by a pool of workers
+//!   2. regular files are streamed by a pool of workers; the small-file lane
+//!      reads disk-offset-ordered, coalesced windows, the big-file lane
+//!      streams 4 MiB chunks
 //!
 //! The byte stream produced for every regular file is identical to
 //! `File.open().read()` of the python library, including its quirks: holes and
@@ -31,16 +32,38 @@ use crate::ext4::{
 // tuning constants
 // ---------------------------------------------------------------------------
 
+/// Per-disk-kind IO tuning. SATA HDDs need strictly sequential image reads
+/// (one head - concurrent readers cause seek thrashing) and large coalescing
+/// windows; SATA SSDs profit from many concurrent readers and need less
+/// aggressive gap merging.
+#[derive(Clone, Copy, Debug)]
+pub struct Tuning {
+    /// Two disk ranges closer than this are merged into one read window.
+    coalesce_gap: u64,
+    /// Upper bound of a single coalesced read window.
+    window_max: u64,
+    /// Chunk size for streaming big files.
+    big_chunk: u64,
+    /// Jobs taken from the sorted queue at once.
+    batch: usize,
+}
+
+pub const HDD_TUNING: Tuning = Tuning {
+    coalesce_gap: 256 * 1024,
+    window_max: 8 * 1024 * 1024,
+    big_chunk: 8 * 1024 * 1024,
+    batch: 8,
+};
+
+pub const SSD_TUNING: Tuning = Tuning {
+    coalesce_gap: 64 * 1024,
+    window_max: 4 * 1024 * 1024,
+    big_chunk: 4 * 1024 * 1024,
+    batch: 8,
+};
+
 /// Files at least this big stream through the big-file lane.
 const BIG_MIN: u64 = 2 * 1024 * 1024;
-/// Jobs taken from the sorted queue at once (read-coalescing lookahead).
-const BATCH: usize = 8;
-/// Two disk ranges closer than this are merged into one read window.
-const COALESCE_GAP: u64 = 64 * 1024;
-/// Upper bound of a single coalesced read window.
-const WINDOW_MAX: u64 = 4 * 1024 * 1024;
-/// Chunk size for streaming big files.
-const BIG_CHUNK: u64 = 4 * 1024 * 1024;
 /// Zero runs at least this long become holes in --sparse mode.
 const SPARSE_MIN: usize = 4096;
 
@@ -54,6 +77,15 @@ pub enum Specials {
     Mknod,
 }
 
+/// IO profile selection (`--disk`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DiskProfile {
+    /// rotational disk (SATA HDD): sequential reads, one reader.
+    Hdd,
+    /// non-rotational (SATA SSD / NVMe): concurrent readers. Default.
+    Ssd,
+}
+
 #[derive(Clone, Debug)]
 pub struct Options {
     pub threads: usize,
@@ -61,6 +93,7 @@ pub struct Options {
     pub preserve_mode: bool,
     pub preserve_times: bool,
     pub specials: Specials,
+    pub disk: DiskProfile,
 }
 
 impl Default for Options {
@@ -77,6 +110,11 @@ impl Default for Options {
             preserve_mode: false,
             preserve_times: false,
             specials: Specials::Skip,
+            // no reliable portable way to tell HDD from SSD on multi-disk
+            // setups (the output directory may live on any device), so the
+            // safe fast default is the SSD profile; --disk hdd opts in to
+            // the single-reader sequential pipeline.
+            disk: DiskProfile::Ssd,
         }
     }
 }
@@ -253,7 +291,18 @@ fn build_segs(inode: &Inode, block_size: u32) -> Vec<Seg> {
 pub fn extract(vol: &Arc<Volume>, out: &Path, opts: &Options) -> Result<Stats> {
     let mut stats = Stats::default();
     let root = vol.read_inode(2)?;
+    let hdd = opts.disk == DiskProfile::Hdd;
+    let tuning = if hdd { HDD_TUNING } else { SSD_TUNING };
 
+    // PARITY: hint the kernel that the image is read front to back
+    #[cfg(target_os = "linux")]
+    unsafe {
+        use std::os::unix::io::AsRawFd;
+        libc::posix_fadvise(vol.file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL);
+    }
+
+    // phase 1: sequential DFS walk in exactly the reference library's
+    // enumeration order. Pure image reads - no output IO happens here.
     let mut dirs: Vec<DirJob> = Vec::new();
     let mut symlinks: Vec<SymlinkJob> = Vec::new();
     let mut jobs: Vec<FileJob> = Vec::new();
@@ -278,9 +327,13 @@ pub fn extract(vol: &Arc<Volume>, out: &Path, opts: &Options) -> Result<Stats> {
     // occurrence in DFS order wins - keep exactly that one.
     dedup_last(&mut jobs);
 
+    // phase 2: create directories and symlinks (parallel, latency-bound)
     create_dirs(opts, &dirs)?;
     create_symlinks(opts, &symlinks)?;
-    extract_files(vol, opts, &jobs, &mut stats)?;
+
+    // phase 3: extract regular files (parallel, IO-bound)
+    extract_files(vol, opts, &jobs, &mut stats, hdd, tuning)?;
+
     Ok(stats)
 }
 
@@ -408,6 +461,21 @@ fn walk(
     jobs: &mut Vec<FileJob>,
     stats: &mut Stats,
 ) -> Result<()> {
+    walk_inner(vol, opts, dir, path, &mut Vec::new(), dirs, symlinks, jobs, stats)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_inner(
+    vol: &Arc<Volume>,
+    opts: &Options,
+    dir: &Inode,
+    path: &Path,
+    components: &mut Vec<Vec<u8>>,
+    dirs: &mut Vec<DirJob>,
+    symlinks: &mut Vec<SymlinkJob>,
+    jobs: &mut Vec<FileJob>,
+    stats: &mut Stats,
+) -> Result<()> {
     let data = vol.read_dir_data(dir)?;
     // PARITY: `Directory.__init__` builds a DXRoot for INDEX directories,
     // which errors when fewer than 40 bytes of directory data are readable.
@@ -422,6 +490,7 @@ fn walk(
         }
         let child_path = path.join(OsStr::from_bytes(&ent.name));
         let inode = vol.read_inode(ent.inode)?;
+        components.push(ent.name.clone());
 
         match inode.file_type() {
             EXT4_FT_DIR => {
@@ -432,11 +501,12 @@ fn walk(
                     mtime: (inode.mtime, inode.mtime_nsec),
                     atime: (inode.atime, inode.atime_nsec),
                 });
-                walk(
+                walk_inner(
                     vol,
                     opts,
                     &inode,
                     &child_path,
+                    components,
                     dirs,
                     symlinks,
                     jobs,
@@ -491,6 +561,7 @@ fn walk(
                 );
             }
         }
+        components.pop();
     }
     Ok(())
 }
@@ -559,6 +630,8 @@ fn extract_files(
     opts: &Options,
     jobs: &[FileJob],
     stats: &mut Stats,
+    hdd: bool,
+    tuning: Tuning,
 ) -> Result<()> {
     if jobs.is_empty() {
         return Ok(());
@@ -582,56 +655,175 @@ fn extract_files(
     let threads = opts.threads.max(1);
     let failed = AtomicBool::new(false);
     let first_err: Mutex<Option<Error>> = Mutex::new(None);
-    let small_next = AtomicU64::new(0);
-    let big_next = AtomicU64::new(0);
     let bytes = AtomicU64::new(0);
 
-    std::thread::scope(|s| {
-        for _ in 0..threads {
-            s.spawn(|| {
-                let mut w = Worker::new(opts);
-                // small-file lane
-                loop {
-                    if failed.load(Ordering::SeqCst) {
-                        return;
+    if hdd {
+        // HDD profile: ONE reader thread does all image IO strictly in disk
+        // order (a SATA HDD has a single head - concurrent readers in
+        // different offset ranges cause seek thrashing); writes are handed to
+        // a pool of writer threads through a bounded queue, so a fast output
+        // disk is still saturated.
+        extract_files_hdd(
+            vol, opts, &small, &big, tuning, &failed, &first_err, &bytes,
+        )?;
+    } else {
+        // SSD profile: every worker reads and writes; deep queues are fine on
+        // flash storage and saturate the device best.
+        let small_next = AtomicU64::new(0);
+        let big_next = AtomicU64::new(0);
+
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    let mut w = Worker::new(opts, tuning);
+                    // small-file lane
+                    loop {
+                        if failed.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        let start = small_next.fetch_add(tuning.batch as u64, Ordering::SeqCst) as usize;
+                        if start >= small.len() {
+                            break;
+                        }
+                        let end = (start + tuning.batch).min(small.len());
+                        if let Err(e) = w.process_batch_files(vol, &small[start..end], &bytes) {
+                            let mut slot = first_err.lock().unwrap();
+                            if slot.is_none() {
+                                *slot = Some(e);
+                            }
+                            failed.store(true, Ordering::SeqCst);
+                            return;
+                        }
                     }
-                    let start = small_next.fetch_add(BATCH as u64, Ordering::SeqCst) as usize;
-                    if start >= small.len() {
+                    // big-file lane
+                    loop {
+                        if failed.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        let i = big_next.fetch_add(1, Ordering::SeqCst) as usize;
+                        if i >= big.len() {
+                            break;
+                        }
+                        if let Err(e) = w.process_big(vol, big[i], &bytes) {
+                            let mut slot = first_err.lock().unwrap();
+                            if slot.is_none() {
+                                *slot = Some(e);
+                            }
+                            failed.store(true, Ordering::SeqCst);
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    stats.bytes = bytes.load(Ordering::SeqCst);
+    let mut slot = first_err.lock().unwrap();
+    match slot.take() {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// HDD pipeline: single sequential reader + parallel writers.
+#[allow(clippy::too_many_arguments)]
+fn extract_files_hdd(
+    vol: &Arc<Volume>,
+    opts: &Options,
+    small: &[&FileJob],
+    big: &[&FileJob],
+    tuning: Tuning,
+    failed: &AtomicBool,
+    first_err: &Mutex<Option<Error>>,
+    bytes: &AtomicU64,
+) -> Result<()> {
+    use std::sync::mpsc;
+
+    let threads = opts.threads.max(1);
+    // bounded queue -> backpressure keeps memory in check (payloads <= BIG_MIN)
+    let (tx, rx) = mpsc::sync_channel::<(usize, Vec<u8>)>(16);
+    let rx = Mutex::new(rx);
+    let small_idx: Vec<usize> = (0..small.len()).collect();
+
+    std::thread::scope(|s| {
+        // reader: strictly sequential image IO
+        {
+            let tx = tx.clone();
+            s.spawn(move || {
+                let mut w = Worker::new(opts, tuning);
+                let mut batch_no = 0usize;
+                'outer: loop {
+                    let start = batch_no * tuning.batch;
+                    if start >= small.len() || failed.load(Ordering::SeqCst) {
                         break;
                     }
-                    let end = (start + BATCH).min(small.len());
-                    if let Err(e) = w.process_batch(vol, &small[start..end], &bytes) {
-                        let mut slot = first_err.lock().unwrap();
-                        if slot.is_none() {
-                            *slot = Some(e);
+                    let end = (start + tuning.batch).min(small.len());
+                    batch_no += 1;
+                    match w.process_batch_collect(vol, &small[start..end], &small_idx[start..end]) {
+                        Ok(payloads) => {
+                            for (ji, data) in payloads {
+                                if tx.send((ji, data)).is_err() {
+                                    break 'outer; // writers are gone
+                                }
+                            }
                         }
-                        failed.store(true, Ordering::SeqCst);
-                        return;
+                        Err(e) => {
+                            let mut slot = first_err.lock().unwrap();
+                            if slot.is_none() {
+                                *slot = Some(e);
+                            }
+                            failed.store(true, Ordering::SeqCst);
+                            break 'outer;
+                        }
                     }
                 }
-                // big-file lane
-                loop {
+                // big files: sequential read+write right here (few and large)
+                for job in big.iter() {
                     if failed.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    let i = big_next.fetch_add(1, Ordering::SeqCst) as usize;
-                    if i >= big.len() {
                         break;
                     }
-                    if let Err(e) = w.process_big(vol, big[i], &bytes) {
+                    if let Err(e) = w.process_big(vol, job, bytes) {
                         let mut slot = first_err.lock().unwrap();
                         if slot.is_none() {
                             *slot = Some(e);
                         }
                         failed.store(true, Ordering::SeqCst);
-                        return;
+                        break;
                     }
+                }
+            });
+        }
+        drop(tx);
+
+        // writers
+        for _ in 0..threads {
+            s.spawn(|| loop {
+                if failed.load(Ordering::SeqCst) {
+                    return;
+                }
+                let item = {
+                    let guard = rx.lock().unwrap();
+                    guard.recv()
+                };
+                match item {
+                    Ok((ji, data)) => {
+                        let job = small[ji];
+                        if let Err(e) = write_output_data(job, opts, &data, bytes) {
+                            let mut slot = first_err.lock().unwrap();
+                            if slot.is_none() {
+                                *slot = Some(e);
+                            }
+                            failed.store(true, Ordering::SeqCst);
+                            return;
+                        }
+                    }
+                    Err(_) => return,
                 }
             });
         }
     });
 
-    stats.bytes = bytes.load(Ordering::SeqCst);
     let mut slot = first_err.lock().unwrap();
     match slot.take() {
         Some(e) => Err(e),
@@ -649,24 +841,56 @@ struct Window {
     buf: Vec<u8>,
 }
 
+/// Where an assembled file stream goes: straight to the output file (SSD path)
+/// or into a buffer that a writer thread will persist (HDD path).
+enum JobSink<'a> {
+    File(StreamWriter),
+    Buf(&'a mut Vec<u8>),
+}
+
+impl JobSink<'_> {
+    fn write_contrib(&mut self, data: &[u8]) {
+        match self {
+            JobSink::File(w) => w.write_contrib(data),
+            JobSink::Buf(v) => v.extend_from_slice(data),
+        }
+    }
+
+    fn add_zeros(&mut self, mut n: u64, zero: &[u8]) {
+        match self {
+            JobSink::File(w) => w.add_zeros(n, zero),
+            JobSink::Buf(v) => {
+                while n > 0 {
+                    let take = (n as usize).min(zero.len());
+                    v.extend_from_slice(&zero[..take]);
+                    n -= take as u64;
+                }
+            }
+        }
+    }
+}
+
 struct Worker {
     opts: Options,
+    tuning: Tuning,
     zero: Vec<u8>,
     windows: Vec<Window>,
     scratch: Vec<u8>,
 }
 
 impl Worker {
-    fn new(opts: &Options) -> Self {
+    fn new(opts: &Options, tuning: Tuning) -> Self {
         Worker {
             opts: opts.clone(),
+            tuning,
             zero: vec![0u8; 1024 * 1024],
             windows: Vec::new(),
-            scratch: Vec::with_capacity(BIG_CHUNK as usize),
+            scratch: Vec::with_capacity(tuning.big_chunk as usize),
         }
     }
 
-    /// Read one disk range into `self.scratch` (looping pread, short at EOF).
+    /// Read one disk range (volume-relative) into `self.scratch`
+    /// (looping pread, short at image EOF).
     fn read_into(&mut self, vol: &Volume, disk_off: u64, len: u64) -> Result<()> {
         self.scratch.clear();
         let mut at = vol.offset + disk_off;
@@ -686,13 +910,64 @@ impl Worker {
         Ok(())
     }
 
-    /// Coalesced-window batch processing for the small-file lane.
-    fn process_batch(
+    /// Coalesced-window batch processing, writing files directly (SSD path).
+    fn process_batch_files(
         &mut self,
         vol: &Arc<Volume>,
         batch: &[&FileJob],
         bytes: &AtomicU64,
     ) -> Result<()> {
+        self.process_batch_impl(vol, batch, None, bytes)
+    }
+
+    /// Coalesced-window batch processing, collecting streams into buffers
+    /// (HDD path). Returns (global job index, data) pairs.
+    fn process_batch_collect(
+        &mut self,
+        vol: &Arc<Volume>,
+        batch: &[&FileJob],
+        idx: &[usize],
+    ) -> Result<Vec<(usize, Vec<u8>)>> {
+        let mut out = Vec::with_capacity(batch.len());
+        let mut bufs: Vec<Vec<u8>> = (0..batch.len()).map(|_| Vec::new()).collect();
+        {
+            let mut sinks: Vec<JobSink> = bufs.iter_mut().map(JobSink::Buf).collect();
+            self.assemble_batch(vol, batch, &mut sinks)?;
+        }
+        for (k, b) in bufs.into_iter().enumerate() {
+            out.push((idx[k], b));
+        }
+        Ok(out)
+    }
+
+    fn process_batch_impl(
+        &mut self,
+        vol: &Arc<Volume>,
+        batch: &[&FileJob],
+        _unused: Option<()>,
+        bytes: &AtomicU64,
+    ) -> Result<()> {
+        let mut sinks: Vec<JobSink> = Vec::with_capacity(batch.len());
+        for job in batch {
+            sinks.push(JobSink::File(StreamWriter::create(job, &self.opts)?));
+        }
+        let lens = self.assemble_batch(vol, batch, &mut sinks)?;
+        drop(sinks);
+        for len in lens {
+            bytes.fetch_add(len, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    /// Core of the small-file lane: read the batch's data with coalesced
+    /// windows and assemble each job's byte stream into its sink.
+    /// Returns the stream length of every job.
+    fn assemble_batch(
+        &mut self,
+        vol: &Arc<Volume>,
+        batch: &[&FileJob],
+        sinks: &mut [JobSink],
+    ) -> Result<Vec<u64>> {
         // gather data runs, ordered by disk position
         let mut runs: Vec<(u64, u64, usize, usize)> = Vec::new(); // (disk, len, job, seg)
         for (ji, job) in batch.iter().enumerate() {
@@ -702,49 +977,46 @@ impl Worker {
         }
         runs.sort_unstable_by_key(|r| r.0);
 
-        // group runs into windows (contiguous slices of the sorted run list)
-        self.windows.clear();
+        // group runs into windows (contiguous slices of the sorted run list);
+        // window buffers are reused across batches to avoid reallocation
+        let mut nwin = 0usize;
+        let mut win_start: Vec<u64> = Vec::new();
+        let mut win_end: Vec<u64> = Vec::new();
         let mut win_of_run: Vec<usize> = vec![usize::MAX; runs.len()];
-        let mut cur_end: u64 = 0;
         for (ri, &(disk, len, _, _)) in runs.iter().enumerate() {
-            let last = self.windows.last();
-            let fits = match last {
-                None => false,
-                Some(w) => {
-                    disk >= w.disk_off
-                        && disk - cur_end <= COALESCE_GAP
-                        && disk + len - w.disk_off <= WINDOW_MAX
+            let fits = match nwin {
+                0 => false,
+                _ => {
+                    let start = win_start[nwin - 1];
+                    let end = win_end[nwin - 1];
+                    disk >= start
+                        && disk - end <= self.tuning.coalesce_gap
+                        && disk + len - start <= self.tuning.window_max
                 }
             };
             if !fits {
-                self.windows.push(Window {
-                    disk_off: disk,
-                    buf: Vec::new(),
-                });
-                cur_end = disk + len;
+                win_start.push(disk);
+                win_end.push(disk + len);
+                nwin += 1;
             } else {
-                cur_end = cur_end.max(disk + len);
+                win_end[nwin - 1] = win_end[nwin - 1].max(disk + len);
             }
-            win_of_run[ri] = self.windows.len() - 1;
+            win_of_run[ri] = nwin - 1;
         }
 
-        // read the windows
-        {
-            let mut win_ranges: Vec<(u64, u64)> = vec![(0, 0); self.windows.len()];
-            for (ri, &(disk, len, _, _)) in runs.iter().enumerate() {
-                let w = &mut win_ranges[win_of_run[ri]];
-                if w.1 == 0 {
-                    *w = (disk, disk + len);
-                } else {
-                    w.1 = w.1.max(disk + len);
-                }
+        // read the windows, reusing stored buffers
+        for wi in 0..nwin {
+            let start = win_start[wi];
+            let len = win_end[wi] - start;
+            self.read_into(vol, start, len)?;
+            if wi >= self.windows.len() {
+                self.windows.push(Window {
+                    disk_off: 0,
+                    buf: Vec::new(),
+                });
             }
-            for (wi, (start, end)) in win_ranges.into_iter().enumerate() {
-                let len = end.saturating_sub(start);
-                self.read_into(vol, start, len)?;
-                self.windows[wi].disk_off = start;
-                self.windows[wi].buf = std::mem::take(&mut self.scratch);
-            }
+            self.windows[wi].disk_off = start;
+            std::mem::swap(&mut self.windows[wi].buf, &mut self.scratch);
         }
 
         // contribution of each run: the bytes that were actually readable
@@ -766,20 +1038,21 @@ impl Worker {
             run_index.insert((ji, si), ri);
         }
 
-        // write the files
+        // assemble the streams
+        let mut lens = Vec::with_capacity(batch.len());
         for (ji, job) in batch.iter().enumerate() {
-            let mut out = StreamWriter::create(job, &self.opts)?;
+            let sink = &mut sinks[ji];
             if let Some(data) = &job.inline {
-                out.write_contrib(data);
+                sink.write_contrib(data);
             } else {
                 let mut pos: u64 = 0;
                 for (si, seg) in job.segs.iter().enumerate() {
                     if seg.file_off > pos {
-                        out.add_zeros(seg.file_off - pos, &self.zero);
+                        sink.add_zeros(seg.file_off - pos, &self.zero);
                         pos = seg.file_off;
                     }
                     let ri = run_index[&(ji, si)];
-                    out.write_contrib(contrib[ri]);
+                    sink.write_contrib(contrib[ri]);
                     // PARITY: zero regions always contribute their nominal
                     // length, data runs contribute whatever was readable
                     // (short reads shift the stream exactly like python's
@@ -787,13 +1060,15 @@ impl Worker {
                     pos += seg.len;
                 }
                 if job.size > pos {
-                    out.add_zeros(job.size - pos, &self.zero);
+                    sink.add_zeros(job.size - pos, &self.zero);
                 }
             }
-            out.finish()?;
-            bytes.fetch_add(out.stream_len(), Ordering::SeqCst);
+            lens.push(match sink {
+                JobSink::File(w) => w.stream_len(),
+                JobSink::Buf(v) => v.len() as u64,
+            });
         }
-        Ok(())
+        Ok(lens)
     }
 
     /// Streaming processing for the big-file lane.
@@ -808,7 +1083,7 @@ impl Worker {
             let mut disk = seg.disk_off;
             let mut remaining = seg.len;
             while remaining > 0 {
-                let want = remaining.min(BIG_CHUNK);
+                let want = remaining.min(self.tuning.big_chunk);
                 self.read_into(vol, disk, want)?;
                 let data = std::mem::take(&mut self.scratch);
                 out.write_contrib(&data);
@@ -957,12 +1232,41 @@ impl StreamWriter {
     }
 }
 
+/// Persist a fully assembled file stream (HDD writer path). Applies the
+/// same sparse / metadata handling as the streaming writer.
+fn write_output_data(
+    job: &FileJob,
+    opts: &Options,
+    data: &[u8],
+    bytes: &AtomicU64,
+) -> Result<()> {
+    let mut out = StreamWriter::create(job, opts)?;
+    out.write_contrib(data);
+    out.finish()?;
+    bytes.fetch_add(data.len() as u64, Ordering::SeqCst);
+    Ok(())
+}
+
 fn zero_run(data: &[u8]) -> usize {
-    let mut n = 0;
-    for &b in data {
-        if b != 0 {
+    // scan 8 bytes at a time; zero runs are common in sparse mode
+    let mut n = 0usize;
+    while n + 8 <= data.len() {
+        let w = u64::from_ne_bytes([
+            data[n],
+            data[n + 1],
+            data[n + 2],
+            data[n + 3],
+            data[n + 4],
+            data[n + 5],
+            data[n + 6],
+            data[n + 7],
+        ]);
+        if w != 0 {
             break;
         }
+        n += 8;
+    }
+    while n < data.len() && data[n] == 0 {
         n += 1;
     }
     n
@@ -1058,3 +1362,4 @@ fn utimensat(
 fn symlink_bytes(target: &[u8], path: &Path) -> Result<()> {
     std::os::unix::fs::symlink(OsStr::from_bytes(target), path).map_err(Error::Io)
 }
+

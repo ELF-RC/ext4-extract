@@ -18,6 +18,8 @@
    顺序读），大文件按 4 MiB 块流式传输。
 4. **吃满硬件**：每个工作线程独立发起批量 IO，源盘与目标盘可同时打满；
    读合并窗口把海量随机小读变成顺序大读（HDD 上是数量级的提升，NVMe 上提升队列深度）。
+5. **SATA HDD / SATA SSD 双介质优化**：`--disk hdd` 使用"单顺序读线程 + 多写线程"
+   流水线消除寻道抖动、加大合并窗口；默认（`--disk ssd`）多读者深队列。
 5. **完整 Unicode 文件名**：文件名按原始字节处理（`OsStr`），中文、emoji、
    无效 UTF-8 字节序列的文件名都完整保留。
 6. **大文件 + 小文件混合负载**：双通道处理（小文件走合并窗口批量通道，
@@ -69,6 +71,7 @@ ext4-extract --preserve system.img out/       # 恢复权限位与时间戳（�
 | `--preserve` | 恢复权限位与时间戳（默认不恢复，与 python 版行为一致且最快） |
 | `--no-mode` / `--no-times` | 单独关闭权限位 / 时间戳恢复（与 `--preserve` 组合使用） |
 | `--specials skip\|mknod` | fifo/字符设备/块设备/socket 的处理方式（默认 skip） |
+| `--disk hdd\|ssd` | IO 介质模式（默认 ssd，见下节） |
 | `-q, --quiet` | 只输出错误 |
 
 > 注：文件内容与文件集合在任何选项组合下都与 python 版逐字节一致；
@@ -103,6 +106,70 @@ PYTHON_EXT4=/path/to/python-ext4 tools/run_parity.sh /tmp/corpus
 `tools/py_extract.py` 是基于 python-ext4 的参考提取器（即"python 版"），
 `tools/compare_trees.py` 对两棵输出树做严格逐字节比对（文件集合、内容哈希、
 链接目标、可选的权限/时间戳）。
+
+## SATA HDD / SATA SSD 介质优化（`--disk`）
+
+不同存储介质的最优 IO 模式完全不同，本工具提供针对性实现。
+`--disk` 只接受 `hdd` 或 `ssd`，**不指定时默认 `ssd` 模式**——
+多磁盘环境下无法可靠判断输出目录所在设备，故不做自动探测，由用户显式声明。
+
+### SATA 机械硬盘（`--disk hdd`）
+
+HDD 随机 4K 读仅 ~100-180 IOPS，顺序读 ~150-200 MB/s——关键在**消灭寻道**：
+
+1. **单顺序读线程流水线**：所有镜像读取由唯一读线程严格按磁盘偏移顺序发起，
+   彻底消除多读者并发导致的磁头寻道抖动；读好的文件流经有界队列交给多个写线程，
+   目标盘是 SSD 时写侧仍能打满。
+2. **更大的合并窗口**：间隙合并阈值 256 KiB、单窗口 8 MiB（SSD 模式为 64 KiB / 4 MiB），
+   顺序流更长、系统调用更少。
+3. **大文件由读线程顺序流式处理**（8 MiB 块），读-写局部性最优。
+4. `posix_fadvise(POSIX_FADV_SEQUENTIAL)` 提示内核激进预读。
+
+### SATA 固态硬盘（`--disk ssd`，默认）
+
+SSD 随机访问快、需要队列深度：
+
+1. **多读者并发**：每个工作线程独立读+写，设备队列深度 = 线程数。
+2. **默认线程超订**：4×CPU（上限 32），充分填充 SSD 内部并行通道。
+3. **适度合并**：64 KiB 间隙合并，既减少系统调用又避免多读无用数据。
+
+两种模式输出**逐字节相同**（差分测试对每种模式单独验证）。
+
+## Android fs_config / file_contexts 生成（`--fsconfig` / `--contexts`）
+
+Android 系统镜像重打包需要每个文件的 uid/gid/mode（fs_config）与 SELinux 标签
+（file_contexts）。本工具可在解包时同时生成这两个文件，**格式与 A.R.T 项目
+（ELF-RC/A.R.T，edge 分支，`Scripts/Extract/ext4.py` 的 `EXT4_EXTRACTOR`）
+逐字节一致**——同一镜像下生成的文件与 A.R.T 的输出可直接 `cmp` 通过：
+
+```bash
+ext4-extract --fsconfig out/config/system_fs_config              --contexts out/config/system_file_contexts              system.img out/system
+```
+
+格式要点（全部复刻 A.R.T 行为，含其怪癖）：
+
+**fs_config**：每行 `<分区名>/<路径> <uid> <gid> <权限八位>`，符号链接行尾附
+` <链接目标>`，带 `security.capability` 时附 ` capabilities=0x...`。注意：
+- uid/gid 只取 **i_uid/i_gid 低 16 位**（A.R.T 的怪癖，如 uid 70000 输出 4464）；
+- 权限为 `i_mode & 07777` 的 4 位八进制（含 suid/sgid/sticky）；
+- `capabilities=` 的十六进制拼接算法与 A.R.T 完全相同（含 values[1] > 65535 分支）；
+- 文件头部固定 3 行（`/`、`/lost+found`、`<分区名>`），其中 system/vendor 分区
+  有各自的特殊顺序与 uid/gid（vendor 用 2000）；
+- 条目按目录遍历（DFS）顺序，与 A.R.T 的扫描顺序相同。
+
+**file_contexts**：每行 `/<转义后的分区名/路径> <SELinux 上下文>`，条目按字节序排序；
+路径中的 `\^$.|?*+(){}[]` 字符加反斜杠转义；有条目时文件头部固定 4 行
+（`/`、`/分区名(/.*)?`、`/分区名`、`/分区名/lost+\found`，上下文取排序后首个匹配
+`lost.{2}found` 正则的行，否则 `u:object_r:rootfs:s0`）；镜像中无任何
+`security.selinux` xattr 时文件内容为单个换行符。
+
+- 分区名取自**镜像文件名**（A.R.T 的 `__file_name` 算法：basename 在首个 `.img`
+  处截断，再截 `.unsparse`）——`system.img` 生成 `system/...` 前缀，与 A.R.T 一致；
+- 普通文件/目录/符号链接都会生成条目（硬链接每个路径一行）；
+- **不传 `--fsconfig` / `--contexts` 参数时不生成对应文件**；
+- 逐字节一致性已通过 6 类测试镜像（含中文文件名、uid>65535、suid、capability
+  大小值、特殊字符名字、无 xattr、lost+found 带 context、system/vendor/product
+  分区名）与 A.R.T 实际运行输出 `cmp` 验证。
 
 ## 性能设计
 
