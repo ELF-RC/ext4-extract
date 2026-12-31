@@ -28,7 +28,10 @@ pub const PY_INODE_STRUCT_SIZE: usize = 160;
 pub const PY_DIRENT_STRUCT_SIZE: usize = 263;
 
 pub const EXT4_FEATURE_INCOMPAT_FILETYPE: u32 = 0x2;
+pub const EXT4_FEATURE_INCOMPAT_EA_INODE: u32 = 0x400;
 pub const EXT4_FEATURE_INCOMPAT_64BIT: u32 = 0x80;
+
+pub const EXT4_XATTR_MAGIC: u32 = 0xEA02_0000;
 
 pub const EXT4_FL_ENCRYPT: u32 = 0x0000_0800;
 pub const EXT4_FL_INDEX: u32 = 0x0000_1000;
@@ -407,6 +410,10 @@ pub struct Inode {
     pub flags: u32,
     pub i_blocks_lo: u32,
     pub i_block: [u8; 60],
+    /// i_file_acl: block number of the external xattr block (0 = none).
+    pub file_acl: u64,
+    /// i_extra_isize: size of the extra inode fields (xattr region follows).
+    pub extra_isize: u16,
     /// Full extent tree in python's BFS order (only when EXTENTS flag set).
     pub extents: Vec<Extent>,
 }
@@ -424,7 +431,11 @@ impl Inode {
         let flags = u32le(raw, 32);
         let mut i_block = [0u8; 60];
         i_block.copy_from_slice(&raw[40..100]);
+        let file_acl_lo = u32le(raw, 104) as u64;
+        // osd2.linux2: l_i_blocks_high@116, l_i_file_acl_high@118, ...
+        let file_acl_high = u16le(raw, 118) as u64;
         let size_high = u32le(raw, 108) as u64;
+        let extra_isize = u16le(raw, 128);
         // ext4 extra timestamps: low 2 bits extend the seconds field to 34
         // bits, upper 30 bits are nanoseconds.
         let ctime_extra = u32le(raw, 132);
@@ -451,6 +462,8 @@ impl Inode {
             flags,
             i_blocks_lo,
             i_block,
+            file_acl: file_acl_high << 32 | file_acl_lo,
+            extra_isize,
             extents: Vec::new(),
         }
     }
@@ -741,3 +754,215 @@ pub fn parse_dir(vol: &Volume, inode: &Inode, data: &[u8]) -> Result<Vec<DirEntr
     Ok(out)
 }
 
+// ---------------------------------------------------------------------------
+// extended attributes (A.R.T EXT4Core/xattr.py semantics)
+// ---------------------------------------------------------------------------
+
+/// Xattr name prefixes by e_name_index (A.R.T NAME_INDICES).
+const XATTR_NAME_INDICES: [&str; 9] = [
+    "",
+    "user.",
+    "system.posix_acl_access",
+    "system.posix_acl_default",
+    "trusted.",
+    "",
+    "security.",
+    "system.",
+    "system.richacl",
+];
+
+/// ISO-8859-2 upper half table (0xA0..0xFF) - xattr entry names are decoded
+/// with this codec by the reference library.
+const ISO_8859_2_HIGH: [char; 96] = [
+    '\u{00A0}', 'Ą', '˘', 'Ł', '¤', 'Ľ', 'Ś', '§', '¨', 'Š', 'Ş', 'Ť', 'Ź', '\u{00AD}', 'Ž', 'Ż',
+    '°', 'ą', '˛', 'ł', '´', 'ľ', 'ś', 'ˇ', '¸', 'š', 'ş', 'ť', 'ź', '˝', 'ž', 'ż',
+    'Ŕ', 'Á', 'Â', 'Ă', 'Ä', 'Ĺ', 'Ć', 'Ç', 'Č', 'É', 'Ę', 'Ë', 'Ě', 'Í', 'Î', 'Ď',
+    'Đ', 'Ń', 'Ň', 'Ó', 'Ô', 'Ő', 'Ö', '×', 'Ř', 'Ů', 'Ú', 'Ű', 'Ü', 'Ý', 'Ţ', 'ß',
+    'ŕ', 'á', 'â', 'ă', 'ä', 'ĺ', 'ć', 'ç', 'č', 'é', 'ę', 'ë', 'ě', 'í', 'î', 'ď',
+    'đ', 'ń', 'ň', 'ó', 'ô', 'ő', 'ö', '÷', 'ř', 'ů', 'ú', 'ű', 'ü', 'ý', 'ţ', '˙',
+];
+
+fn decode_iso_8859_2(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|&b| {
+            if b < 0xA0 {
+                b as char
+            } else {
+                ISO_8859_2_HIGH[(b - 0xA0) as usize]
+            }
+        })
+        .collect()
+}
+
+/// One extended attribute: fully qualified name and raw value.
+pub struct Xattr {
+    pub name: String,
+    pub value: Vec<u8>,
+}
+
+impl Volume {
+    /// PARITY (A.R.T EXT4Core `Inode.xattrs`): collect inline (inode body) and
+    /// external (i_file_acl block) extended attributes of an inode.
+    ///
+    /// Quirks replicated from the reference implementation:
+    ///   * inline region sits at inode.offset + 128 + i_extra_isize and is only
+    ///     parsed when the inode is larger than 128 bytes; bad magic there is
+    ///     silently skipped
+    ///   * external block needs magic 0xEA020000 and h_blocks == 1; A.R.T
+    ///     aborts on violation - we warn and skip the region instead so that
+    ///     extraction of the files themselves still succeeds (documented
+    ///     deviation; valid Android images are unaffected)
+    ///   * entries stop at the first all-zero header tuple
+    ///   * unknown e_name_index values map to the empty prefix (A.R.T passes
+    ///     ignore_attr_name_index=True)
+    ///   * value bounds outside the region yield an empty value
+    ///   * e_value_inum is only honoured when INCOMPAT_EA_INODE is set; the
+    ///     value then lives in that inode's data
+    pub fn read_xattrs(&self, inode: &Inode) -> Vec<Xattr> {
+        let mut out = Vec::new();
+        let inode_size = self.inode_size as u64;
+
+        // inline xattrs (inode body)
+        if inode_size > EXT4_GOOD_OLD_INODE_SIZE as u64 {
+            let inline_offset =
+                inode.offset + EXT4_GOOD_OLD_INODE_SIZE as u64 + inode.extra_isize as u64;
+            let inline_size = (inode.offset + inode_size).saturating_sub(inline_offset);
+            if inline_size > 4 {
+                self.parse_xattr_region(inode, inline_offset, inline_size, false, &mut out);
+            }
+        }
+
+        // external xattr block
+        if inode.file_acl != 0 {
+            let block_offset = inode.file_acl * self.block_size as u64;
+            let mut hdr = [0u8; 32];
+            match read_exact_at(&self.file, self.offset + block_offset, &mut hdr) {
+                Ok(()) => {
+                    let magic = u32le(&hdr, 0);
+                    let h_blocks = u32le(&hdr, 8);
+                    if magic != EXT4_XATTR_MAGIC {
+                        eprintln!(
+                            "warning: external xattr block of inode {} has bad magic 0x{magic:08X}, skipping",
+                            inode.ino
+                        );
+                    } else if h_blocks != 1 {
+                        eprintln!(
+                            "warning: external xattr block of inode {} has h_blocks={h_blocks}, skipping",
+                            inode.ino
+                        );
+                    } else {
+                        let block_size = self.block_size as u64;
+                        self.parse_xattr_region(inode, block_offset, block_size, true, &mut out);
+                    }
+                }
+                Err(_) => {
+                    eprintln!(
+                        "warning: external xattr block of inode {} is unreadable, skipping",
+                        inode.ino
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    /// Iterate the xattr entries of one region (inline body or external block).
+    fn parse_xattr_region(
+        &self,
+        inode: &Inode,
+        region_start: u64,
+        region_size: u64,
+        external: bool,
+        out: &mut Vec<Xattr>,
+    ) {
+        // header magic (both layouts start with it)
+        let mut magic_buf = [0u8; 4];
+        if read_exact_at(&self.file, self.offset + region_start, &mut magic_buf).is_err() {
+            return;
+        }
+        if u32le(&magic_buf, 0) != EXT4_XATTR_MAGIC {
+            if external {
+                eprintln!(
+                    "warning: external xattr block of inode {} has bad magic, skipping",
+                    inode.ino
+                );
+            }
+            return;
+        }
+
+        let header_size: u64 = if external { 32 } else { 4 };
+        let ea_inode_enabled =
+            self.feature_incompat & EXT4_FEATURE_INCOMPAT_EA_INODE != 0;
+        let data_size = region_size.saturating_sub(header_size);
+        let mut i: u64 = 0;
+        while i < data_size {
+            let entry_off = region_start + header_size + i;
+            let mut ent = [0u8; 16];
+            if read_exact_at(&self.file, self.offset + entry_off, &mut ent).is_err() {
+                break;
+            }
+            let e_name_len = ent[0] as u64;
+            let e_name_index = ent[1] as usize;
+            let e_value_offs = u16le(&ent, 2) as u64;
+            let e_value_inum_raw = u32le(&ent, 4);
+            let e_value_size = u32le(&ent, 8) as u64;
+            let value_inum = if ea_inode_enabled { e_value_inum_raw } else { 0 };
+
+            // PARITY: termination check ignores e_value_inum unless the
+            // EA_INODE feature is on (reference `value_inum` property).
+            if (e_name_len | e_name_index as u64 | e_value_offs | value_inum as u64) == 0 {
+                break;
+            }
+
+            // name bytes follow the 16-byte entry
+            let mut name_bytes = vec![0u8; e_name_len as usize];
+            if read_exact_at(
+                &self.file,
+                self.offset + entry_off + 16,
+                &mut name_bytes,
+            )
+            .is_err()
+            {
+                break;
+            }
+            // PARITY: unknown name index -> empty prefix (ignore_attr_name_index)
+            let prefix = if e_name_index < XATTR_NAME_INDICES.len() {
+                XATTR_NAME_INDICES[e_name_index]
+            } else {
+                ""
+            };
+            let name = format!("{}{}", prefix, decode_iso_8859_2(&name_bytes));
+
+            // value resolution
+            let value = if value_inum != 0 {
+                // large value stored in its own inode (EA_INODE feature)
+                match self.read_inode(value_inum) {
+                    Ok(ea_ino) => self.read_file_all(&ea_ino).unwrap_or_default(),
+                    Err(_) => Vec::new(),
+                }
+            } else if e_value_size != 0 {
+                let value_offset = if external {
+                    region_start + e_value_offs
+                } else {
+                    region_start + 4 + e_value_offs
+                };
+                // PARITY: out-of-bounds values read back as empty
+                if value_offset + e_value_size > region_start + region_size {
+                    Vec::new()
+                } else {
+                    self.read_may_short(value_offset, e_value_size as usize)
+                        .unwrap_or_default()
+                }
+            } else {
+                Vec::new()
+            };
+
+            out.push(Xattr { name, value });
+
+            // PARITY: entries are padded to 4 bytes
+            let entry_size = 16 + e_name_len;
+            i += 4 * ((entry_size + 3) / 4);
+        }
+    }
+}

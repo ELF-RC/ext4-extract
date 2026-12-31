@@ -94,6 +94,13 @@ pub struct Options {
     pub preserve_times: bool,
     pub specials: Specials,
     pub disk: DiskProfile,
+    /// Generate an Android fs_config file in A.R.T's exact format.
+    pub fsconfig: Option<PathBuf>,
+    /// Generate an Android file_contexts file in A.R.T's exact format.
+    pub contexts: Option<PathBuf>,
+    /// Partition name prefix derived from the image file name (A.R.T's
+    /// __file_name algorithm) - used in fs_config / file_contexts paths.
+    pub partition_name: Vec<u8>,
 }
 
 impl Default for Options {
@@ -115,6 +122,9 @@ impl Default for Options {
             // safe fast default is the SSD profile; --disk hdd opts in to
             // the single-reader sequential pipeline.
             disk: DiskProfile::Ssd,
+            fsconfig: None,
+            contexts: None,
+            partition_name: Vec::new(),
         }
     }
 }
@@ -132,6 +142,31 @@ pub struct Stats {
 // ---------------------------------------------------------------------------
 // file jobs
 // ---------------------------------------------------------------------------
+
+/// What kind of node a config entry describes (A.R.T emits fs_config lines
+/// for exactly these three kinds).
+#[derive(Clone, Debug)]
+enum EntryKind {
+    Dir,
+    File,
+    Symlink(Vec<u8>),
+}
+
+/// One collected tree entry for fs_config / file_contexts generation.
+struct ConfigEntry {
+    /// Path components (raw name bytes, verbatim).
+    components: Vec<Vec<u8>>,
+    /// Low 16 bits of i_uid / i_gid - A.R.T uses exactly these.
+    uid: u32,
+    gid: u32,
+    /// Raw i_mode (permission bits are mode & 0o7777).
+    mode: u16,
+    kind: EntryKind,
+    /// security.capability rendered like A.R.T ("0x..."), if present.
+    caps: Option<String>,
+    /// security.selinux value bytes, if present.
+    selinux: Option<Vec<u8>>,
+}
 
 /// One contiguous run of initialized file data.
 #[derive(Clone, Copy, Debug)]
@@ -303,9 +338,11 @@ pub fn extract(vol: &Arc<Volume>, out: &Path, opts: &Options) -> Result<Stats> {
 
     // phase 1: sequential DFS walk in exactly the reference library's
     // enumeration order. Pure image reads - no output IO happens here.
+    let want_cfg = opts.fsconfig.is_some() || opts.contexts.is_some();
     let mut dirs: Vec<DirJob> = Vec::new();
     let mut symlinks: Vec<SymlinkJob> = Vec::new();
     let mut jobs: Vec<FileJob> = Vec::new();
+    let mut cfgs: Vec<ConfigEntry> = Vec::new();
     dirs.push(DirJob {
         path: out.to_path_buf(),
         mode: root.mode,
@@ -321,6 +358,8 @@ pub fn extract(vol: &Arc<Volume>, out: &Path, opts: &Options) -> Result<Stats> {
         &mut symlinks,
         &mut jobs,
         &mut stats,
+        want_cfg,
+        &mut cfgs,
     )?;
 
     // duplicate output paths: the reference script opens with "wb" so the last
@@ -334,6 +373,16 @@ pub fn extract(vol: &Arc<Volume>, out: &Path, opts: &Options) -> Result<Stats> {
     // phase 3: extract regular files (parallel, IO-bound)
     extract_files(vol, opts, &jobs, &mut stats, hdd, tuning)?;
 
+    // phase 4: Android fs_config / file_contexts (A.R.T exact format);
+    // only generated when explicitly requested
+    if let Some(path) = &opts.fsconfig {
+        let content = fsconfig_content(&opts.partition_name, &cfgs);
+        write_config_file(path, &content)?;
+    }
+    if let Some(path) = &opts.contexts {
+        let content = contexts_content(&opts.partition_name, &cfgs);
+        write_config_file(path, &content)?;
+    }
     Ok(stats)
 }
 
@@ -460,8 +509,10 @@ fn walk(
     symlinks: &mut Vec<SymlinkJob>,
     jobs: &mut Vec<FileJob>,
     stats: &mut Stats,
+    want_cfg: bool,
+    cfgs: &mut Vec<ConfigEntry>,
 ) -> Result<()> {
-    walk_inner(vol, opts, dir, path, &mut Vec::new(), dirs, symlinks, jobs, stats)
+    walk_inner(vol, opts, dir, path, &mut Vec::new(), dirs, symlinks, jobs, stats, want_cfg, cfgs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -475,6 +526,8 @@ fn walk_inner(
     symlinks: &mut Vec<SymlinkJob>,
     jobs: &mut Vec<FileJob>,
     stats: &mut Stats,
+    want_cfg: bool,
+    cfgs: &mut Vec<ConfigEntry>,
 ) -> Result<()> {
     let data = vol.read_dir_data(dir)?;
     // PARITY: `Directory.__init__` builds a DXRoot for INDEX directories,
@@ -494,6 +547,9 @@ fn walk_inner(
 
         match inode.file_type() {
             EXT4_FT_DIR => {
+                if want_cfg {
+                    collect_config_entry(vol, &inode, components, EntryKind::Dir, cfgs);
+                }
                 stats.dirs += 1;
                 dirs.push(DirJob {
                     path: child_path.clone(),
@@ -511,9 +567,14 @@ fn walk_inner(
                     symlinks,
                     jobs,
                     stats,
+                    want_cfg,
+                    cfgs,
                 )?;
             }
             EXT4_FT_REG_FILE => {
+                if want_cfg {
+                    collect_config_entry(vol, &inode, components, EntryKind::File, cfgs);
+                }
                 let inline = if inode.is_inline() {
                     // PARITY: `Inode._open()` inline path reads i_size bytes
                     // from the inode table starting at i_block - unclamped, it
@@ -541,6 +602,15 @@ fn walk_inner(
             EXT4_FT_SYMLINK => {
                 // PARITY: `SymbolicLink.readlink()` bytes become the target.
                 let target = vol.read_symlink(&inode)?;
+                if want_cfg {
+                    collect_config_entry(
+                        vol,
+                        &inode,
+                        components,
+                        EntryKind::Symlink(target.clone()),
+                        cfgs,
+                    );
+                }
                 stats.symlinks += 1;
                 symlinks.push(SymlinkJob {
                     path: child_path,
@@ -1370,3 +1440,240 @@ fn symlink_bytes(target: &[u8], path: &Path) -> Result<()> {
     std::os::unix::fs::symlink(OsStr::from_bytes(target), path).map_err(Error::Io)
 }
 
+// ---------------------------------------------------------------------------
+// Android fs_config / file_contexts generation
+//
+// PARITY: these two files are byte-for-byte identical to what A.R.T
+// (https://github.com/ELF-RC/A.R.T, edge branch, Scripts/Extract/ext4.py
+// EXT4_EXTRACTOR) generates while unpacking an ext4 image:
+//
+// fs_config line formats:
+//   <partition>/<path> <uid> <gid> <mode4o>[ capabilities=0x..]
+//   symlinks append " <link target>"
+// headers (inserted exactly like A.R.T does):
+//   partition == system : "/ 0 0 0755", "/lost+found 0 0 0700", "<p> 0 0 0755"
+//   partition == vendor : "/ 0 2000 0755", "<p> 0 0 0755", "<p> 0 2000 0755"
+//   other               : "/ 0 0 0755", "<p> 0 0 0755", "/lost+found 0 0 0700"
+// uid/gid are the LOW 16 BITS of i_uid/i_gid (A.R.T quirk), mode is
+// i_mode & 07777 rendered as 4-digit octal.
+//
+// file_contexts line format:
+//   /<escaped partition/path> <selinux context>   (entries, byte-sorted)
+// escape set: \ ^ $ . | ? * + ( ) { } [ ]
+// when at least one entry exists, four header lines are prepended:
+//   / <ctx>, /<p>(/.*)? <ctx>, /<p> <ctx>, /<p>/lost+\found <ctx>
+// where <ctx> is the context of the first (sorted) line matching the regex
+// lost.{2}found, or u:object_r:rootfs:s0; without any entry the file is a
+// single newline.
+// ---------------------------------------------------------------------------
+
+/// Collect the config-relevant metadata of one entry (xattrs are read here,
+/// exactly like A.R.T does while scanning the tree).
+fn collect_config_entry(
+    vol: &Arc<Volume>,
+    inode: &Inode,
+    components: &[Vec<u8>],
+    kind: EntryKind,
+    cfgs: &mut Vec<ConfigEntry>,
+) {
+    let mut caps = None;
+    let mut selinux = None;
+    for xa in vol.read_xattrs(inode) {
+        if xa.name == "security.selinux" {
+            selinux = Some(xa.value);
+        } else if xa.name == "security.capability" {
+            caps = caps_string(&xa.value);
+        }
+    }
+    cfgs.push(ConfigEntry {
+        components: components.to_vec(),
+        // PARITY: A.R.T uses int(i_uid)/int(i_gid) - the low 16 bits only
+        uid: inode.uid & 0xFFFF,
+        gid: inode.gid & 0xFFFF,
+        mode: inode.mode,
+        kind,
+        caps,
+        selinux,
+    });
+}
+
+/// A.R.T's security.capability rendering:
+///   values = unpack('<5I', value)
+///   if values[1] > 65535: hex(int(f'{v[3]:04x}{v[1]:04x}', 16))
+///   else:               hex(int(f'{v[3]:04x}{v[2]:04x}{v[1]:04x}', 16))
+/// (A.R.T aborts on values not exactly 20 bytes; we use the first 20 bytes
+/// when at least 20 are present - valid Android images always carry v2 caps.)
+fn caps_string(value: &[u8]) -> Option<String> {
+    if value.len() < 20 {
+        return None;
+    }
+    let rd = |i: usize| -> u32 {
+        u32::from_le_bytes([
+            value[i * 4],
+            value[i * 4 + 1],
+            value[i * 4 + 2],
+            value[i * 4 + 3],
+        ])
+    };
+    let (v1, v2, v3) = (rd(1), rd(2), rd(3));
+    let hexstr = if v1 > 65535 {
+        format!("{:04x}{:04x}", v3, v1)
+    } else {
+        format!("{:04x}{:04x}{:04x}", v3, v2, v1)
+    };
+    let n = u64::from_str_radix(&hexstr, 16).ok()?;
+    Some(format!("{n:#x}"))
+}
+
+fn join_lines(lines: &[Vec<u8>]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        if i > 0 {
+            out.push(b'\n');
+        }
+        out.extend_from_slice(l);
+    }
+    // A.R.T writes with print(): the file always ends with a newline, even
+    // when there are no lines at all
+    out.push(b'\n');
+    out
+}
+
+fn entry_fs_path(partition: &[u8], components: &[Vec<u8>]) -> Vec<u8> {
+    let mut p: Vec<u8> = Vec::new();
+    p.extend_from_slice(partition);
+    p.push(b'/');
+    for (i, c) in components.iter().enumerate() {
+        if i > 0 {
+            p.push(b'/');
+        }
+        p.extend_from_slice(c);
+    }
+    p
+}
+
+fn fsconfig_content(partition: &[u8], entries: &[ConfigEntry]) -> Vec<u8> {
+    let mut lines: Vec<Vec<u8>> = Vec::with_capacity(entries.len() + 3);
+    for e in entries {
+        let mut line = entry_fs_path(partition, &e.components);
+        line.extend_from_slice(
+            format!(
+                " {} {} {:04o}",
+                e.uid & 0xFFFF,
+                e.gid & 0xFFFF,
+                e.mode & 0o7777
+            )
+            .as_bytes(),
+        );
+        if let Some(caps) = &e.caps {
+            line.extend_from_slice(b" capabilities=");
+            line.extend_from_slice(caps.as_bytes());
+        }
+        if let EntryKind::Symlink(target) = &e.kind {
+            line.push(b' ');
+            line.extend_from_slice(target);
+        }
+        lines.push(line);
+    }
+
+    // A.R.T's three header inserts, in exactly this order
+    let is_vendor = partition == b"vendor";
+    let is_system = partition == b"system";
+    let a: Vec<u8> = if is_vendor {
+        b"/ 0 2000 0755".to_vec()
+    } else {
+        b"/ 0 0 0755".to_vec()
+    };
+    lines.insert(0, a);
+    let b: Vec<u8> = if is_vendor {
+        [partition, b" 0 2000 0755".as_ref()].concat()
+    } else {
+        b"/lost+found 0 0 0700".to_vec()
+    };
+    lines.insert(1, b);
+    let c: Vec<u8> = [partition, b" 0 0 0755".as_ref()].concat();
+    lines.insert(if is_system { 2 } else { 1 }, c);
+
+    join_lines(&lines)
+}
+
+/// Escape the A.R.T file_contexts regex metacharacters.
+fn escape_contexts(path: &[u8]) -> Vec<u8> {
+    const SPECIAL: &[u8] = b"\\^$.|?*+(){}[]";
+    let mut out = Vec::with_capacity(path.len());
+    for &b in path {
+        if SPECIAL.contains(&b) {
+            out.push(b'\\');
+        }
+        out.push(b);
+    }
+    out
+}
+
+/// A.R.T's root-context probe: regex `lost.{2}found` over the line.
+fn line_has_lost_found(line: &[u8]) -> bool {
+    if line.len() < 11 {
+        return false;
+    }
+    for i in 0..=(line.len() - 11) {
+        if &line[i..i + 4] == b"lost" && &line[i + 6..i + 11] == b"found" {
+            return true;
+        }
+    }
+    false
+}
+
+fn contexts_content(partition: &[u8], entries: &[ConfigEntry]) -> Vec<u8> {
+    let mut lines: Vec<Vec<u8>> = Vec::new();
+    for e in entries {
+        if let Some(ctx) = &e.selinux {
+            // A.R.T: value.decode('utf-8').rstrip(chr(0)) - trailing NULs
+            // stripped; invalid UTF-8 becomes lossy here (A.R.T would abort)
+            let mut value = String::from_utf8_lossy(ctx).into_owned().into_bytes();
+            while value.last() == Some(&0) {
+                value.pop();
+            }
+            let mut line: Vec<u8> = Vec::new();
+            line.push(b'/');
+            line.extend_from_slice(&escape_contexts(&entry_fs_path(partition, &e.components)));
+            line.push(b' ');
+            line.extend_from_slice(&value);
+            lines.push(line);
+        }
+    }
+
+    if !lines.is_empty() {
+        // byte-wise sort == Python str sort for UTF-8 strings
+        lines.sort();
+        // root context: context of the first line matching lost.{2}found
+        let mut root_context: Option<Vec<u8>> = None;
+        for line in &lines {
+            if line_has_lost_found(line) {
+                if let Some(sp) = line.iter().position(|&b| b == b' ') {
+                    root_context = Some(line[sp + 1..].to_vec());
+                    break;
+                }
+            }
+        }
+        let root = root_context.unwrap_or_else(|| b"u:object_r:rootfs:s0".to_vec());
+        let h0: Vec<u8> = [b"/ ".as_ref(), &root].concat();
+        let h1: Vec<u8> = [b"/".as_ref(), partition, b"(/.*)? ".as_ref(), &root].concat();
+        let h2: Vec<u8> = [b"/".as_ref(), partition, b" ".as_ref(), &root].concat();
+        let h3: Vec<u8> = [b"/".as_ref(), partition, b"/lost+\\found ".as_ref(), &root].concat();
+        lines.insert(0, h0);
+        lines.insert(1, h1);
+        lines.insert(2, h2);
+        lines.insert(3, h3);
+    }
+
+    join_lines(&lines)
+}
+
+fn write_config_file(path: &Path, content: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(Error::Io)?;
+        }
+    }
+    fs::write(path, content).map_err(Error::Io)
+}

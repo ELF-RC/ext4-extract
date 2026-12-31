@@ -7,6 +7,7 @@ mod ext4;
 mod extract;
 
 use std::fs::File;
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -37,6 +38,12 @@ Options:
                          ssd: concurrent readers, deep queues (SATA SSD/NVMe);
                          hdd: single sequential reader + parallel writers,
                          larger read windows (no seek thrashing on SATA HDDs)
+      --fsconfig <FILE>  also generate an Android fs_config file at <FILE>
+                         (byte-for-byte the format A.R.T produces); omit to
+                         not generate the file
+      --contexts <FILE>  also generate an Android file_contexts file at
+                         <FILE> (byte-for-byte the format A.R.T produces);
+                         omit to not generate the file
   -q, --quiet            only print errors
   -h, --help             print this help
   -V, --version          print version
@@ -108,6 +115,14 @@ fn parse_args() -> Result<Cli, String> {
                     }
                 };
             }
+            "--fsconfig" => {
+                let v = args.next().ok_or("--fsconfig needs a path")?;
+                opts.fsconfig = Some(PathBuf::from(v));
+            }
+            "--contexts" => {
+                let v = args.next().ok_or("--contexts needs a path")?;
+                opts.contexts = Some(PathBuf::from(v));
+            }
             "-q" | "--quiet" => quiet = true,
             other if other.starts_with('-') => {
                 return Err(format!("unknown option: {other}"));
@@ -126,6 +141,9 @@ fn parse_args() -> Result<Cli, String> {
 
     let image = image.ok_or("missing <IMAGE> argument")?;
     let output = output.ok_or("missing <OUTPUT_DIR> argument")?;
+    // A.R.T derives the fs_config / file_contexts path prefix from the image
+    // file name (basename, split at '.img' / '.unsparse') - replicate exactly
+    opts.partition_name = partition_name_from_image(&image);
 
     Ok(Cli {
         image,
@@ -134,6 +152,29 @@ fn parse_args() -> Result<Cli, String> {
         opts,
         quiet,
     })
+}
+
+/// A.R.T `__file_name`: basename.split('.img')[0].split('.unsparse')[0]
+/// with '/' replaced by '\' (irrelevant for basenames).
+fn partition_name_from_image(path: &std::path::Path) -> Vec<u8> {
+    let base = path
+        .file_name()
+        .map(|s| s.as_bytes().to_vec())
+        .unwrap_or_default();
+    let split_first = |hay: &[u8], needle: &[u8]| -> Vec<u8> {
+        if needle.is_empty() || hay.len() < needle.len() {
+            return hay.to_vec();
+        }
+        for i in 0..=(hay.len() - needle.len()) {
+            if &hay[i..i + needle.len()] == needle {
+                return hay[..i].to_vec();
+            }
+        }
+        hay.to_vec()
+    };
+    let n = split_first(&base, b".img");
+    let n = split_first(&n, b".unsparse");
+    n.iter().map(|&b| if b == b'/' { b'\\' } else { b }).collect()
 }
 
 fn parse_num(s: &str) -> Option<u64> {

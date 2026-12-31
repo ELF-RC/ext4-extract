@@ -20,6 +20,9 @@
    读合并窗口把海量随机小读变成顺序大读（HDD 上是数量级的提升，NVMe 上提升队列深度）。
 5. **SATA HDD / SATA SSD 双介质优化**：`--disk hdd` 使用"单顺序读线程 + 多写线程"
    流水线消除寻道抖动、加大合并窗口；默认（`--disk ssd`）多读者深队列。
+6. **Android fs_config / file_contexts 生成**：`--fsconfig <FILE>`、`--contexts <FILE>`
+   生成的文件与 [A.R.T](https://github.com/ELF-RC/A.R.T)（edge 分支）ext4 分解的输出
+   **逐字节一致**；不传参数则不生成。
 5. **完整 Unicode 文件名**：文件名按原始字节处理（`OsStr`），中文、emoji、
    无效 UTF-8 字节序列的文件名都完整保留。
 6. **大文件 + 小文件混合负载**：双通道处理（小文件走合并窗口批量通道，
@@ -59,6 +62,8 @@ ext4-extract --offset 4096 embedded.img out/  # 镜像内嵌于其他文件时�
 ext4-extract --sparse huge.img out/           # 零区域写为稀疏洞（内容字节一致，省空间/提速）
 ext4-extract -j 16 system.img out/            # 指定线程数
 ext4-extract --preserve system.img out/       # 恢复权限位与时间戳（默认不恢复，与 python 版一致）
+ext4-extract --fsconfig fs_config --contexts file_contexts system.img out/
+                                              # 同时生成 Android fs_config 与 file_contexts
 ```
 
 选项：
@@ -72,6 +77,8 @@ ext4-extract --preserve system.img out/       # 恢复权限位与时间戳（�
 | `--no-mode` / `--no-times` | 单独关闭权限位 / 时间戳恢复（与 `--preserve` 组合使用） |
 | `--specials skip\|mknod` | fifo/字符设备/块设备/socket 的处理方式（默认 skip） |
 | `--disk hdd\|ssd` | IO 介质模式（默认 ssd，见下节） |
+| `--fsconfig <FILE>` | 生成 Android fs_config（A.R.T 格式），不传则不生成 |
+| `--contexts <FILE>` | 生成 Android file_contexts（A.R.T 格式），不传则不生成 |
 | `-q, --quiet` | 只输出错误 |
 
 > 注：文件内容与文件集合在任何选项组合下都与 python 版逐字节一致；
